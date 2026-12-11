@@ -1,0 +1,164 @@
+\documentclass[10pt]{article}
+\usepackage{nips_2025}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{subcaption}
+\usepackage{hyperref}
+
+\title{Magic: The Gathering Image Matching}
+
+\author{
+  \texttt{levkoch@uw.edu} \\
+  Project adapted from prior work co-created with \texttt{riyosha@uw.edu} \\
+}
+
+\date{December 11, 2026}
+
+\newcommand{\cell}[1]{\includegraphics[width=0.23\textwidth,height=0.23\textwidth,keepaspectratio]{#1}}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This project expands on \href{https://github.com/levkoch/mtg-match}{prior work} on Magic: The Gathering card detection and matching from photographs by exploring altnerate ways to match between detected cards and a database of potential candidate labels. Detecting cards poses a unique technical challenge due to the high number of possible labels, yet each card exhibits low variance between prints. By implementing more robust detection and matching algorithms, we are able to create a usable process that can run at 100ms per iteration with 40MB of memory usage by leveraging PCA compression.
+\end{abstract}
+
+\section{Introduction}
+
+Magic: The Gathering is one of the world's most popular trading card games, with over 34,000 unique cards in existence and 108,000 variants of those cards. Collectors, players, and retailers frequently need to identify and catalog cards for inventory management, a process that is traditionally manual and time-consuming.
+
+The previous work on this project built three components to achieve this goal: card detection, which localizes and extracts the card region from an image using edge detection and perspective correction; card matching, which identifies the card by comparing the extracted image against a reference database; and detection filtering, which calculates the confidence of the system with a match to filter out false positives.
+
+This work improves card detection, but primarily explores more efficient and effective ways for card matching, allowing for the system to be be better automated. It introduces a new dataset of real images, which allows a better view into how this system would perform in practice, along with analyzing the effectiveness of compression approaches, which balance the robustness of matching with efficiency. Detection filtering is left out as a result of reduced failure rate more robust detection systems.
+
+\section{Card Detection}
+
+Card detection localizes the card within an image and applies perspective correction to produce a normalized, frontal view. Magic: The Gathering cards have consistent rectangular shapes and are typically flat, which simplifies detection. However, challenges include varied backgrounds, poor camera quality, lighting conditions, and card orientations.
+
+To simplify card detection to be able to focus more on card matching, this iteration on the project focused on MTG cards with a black border, as most cards feature one, and it is a strong visual cue for detection. The updated border detection processes images as follows:
+
+\begin{enumerate}
+\item The image is resized to reduce the pixel space the detection will need to operate on.
+\item Potential black border contours in the image are detected using a panel of masks: thresholds on the highest intensity value across the Blue, Red, or Green color of a pixel, an Otsu foreground detection, and an comparison between pixel darkness across the entire image.
+\item These masks are then cleaned up with close and open operations, to fill in gaps and reduce noise.
+\item Candidate quadrilateral bounding boxes for the card are created by approximating a 4-point polygon based on the outer and inner edges of the contours.
+\item The candidates are lastly ranked based on their proportions, the colors of the inner borders, and the amount of detail present within the interior, returning the top scoring candidate if it clears a threshold to reduce false positives.
+\end{enumerate}
+
+By introducing checks to ensure the candidates are card-like, the detection system is conservatively less prone to detecting phony regions as a prospective card. This process was operated and tested on a synthetic card pool, with a set 8,000 random cards warped, rotated, and superimposed on an assortment of backgrounds. Using a wide range of synthetic images for this test is satisfactory, as this is a lower complexity task which does not get tainted by having access to the exact image copy as the following section is. Understanding the detection quality of an card requires access to the true corner points, which would have been a torturous undertaking for manual data labeling.
+
+Using a tune and holdout 70-30 split of the synthetic images, the process was more consistently able to produce a detection, and quality detections. (Table 1) Prior iterations of this process were able to get a good approximation of where the card woudl be, as nearly all detected cards would have an IoU over 0.9, but few of those would then clear the IoU over 0.95 bar. With the new detection methods, more detections are made, and although the conversion rate between detection to higher quality detections fares worse, it's still much above the prior detector's capabilities. Most of these performance gains with the ensemble of masks seem to come from the dark pixel mask, which may merely be an indication that the synthetic images lend themselves better to this mask.
+
+Running all three masks incurs a fairly significant time cost of 61 ms per image. After building the entire process using the three mask method, the demo was able to run at around 100 ms per iteration, meaning that the dominant chunk of time is spent on extracting the card from the rest of the image. Using only the dark mask could be a reasonable consideration as it runs in half the time as the full suite. However, the increaced latency didn't seem necessary for detecting stationary objects from a video stream, and I didn't want to be overreliant on purely synthetic data to make such a decision.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Method} & \textbf{Detections} & \textbf{IoU $\geq$ 0.9} & \textbf{IoU $\geq$ 0.95} & \textbf{Time (ms)} \\
+\midrule
+legacy (border detection) & 0.754 & 0.722 & 0.158 & 24.0 \\
+updated (all masks)       & 0.946 & 0.854 & 0.814 & 61.6 \\
+updated (only dark)       & 0.939 & 0.846 & 0.844 & 35.7 \\
+updated (only adaptive)   & 0.799 & 0.716 & 0.698 & 33.6 \\
+updated (only inner)      & 0.850 & 0.747 & 0.408 & 27.3 \\
+\bottomrule
+\end{tabular}
+\caption{Comparing extraction methods. The three middle columns are the fractions of test images which produced any sort of detection, produced a detection with an IoU with the expected bounding box of 0.9 or greater, and 0.95 or greater.}
+\end{table}
+
+\section{Card Matching}
+
+Once a card is detected and normalized, the next challenge is identifying which card it is from a database of reference images. Cards in the reference catalogue, which can be matched to, get preprocessed ahead of time to a vector representation, which we can similarly apply to a detected card at inference. Then, the detected card can be quickly scored against the database, with the detected card being labeled as a match to the highest scoring reference card.
+
+For this process, both speed and memory usage are a consideration. To be able to compute similarity scores, all of the representations need to fit into memory comfortably, and with 80,000 cards that need a representation, memory usage can get out of control quickly.
+
+There are many ways to represent an image as a vector, so I tested out a whole slew of possible implementations. The cards are firstly turned into a pixel descriptor, using a CLAHE contrast boost and blur before downsampling. The vectors are then normalized, which combats lighting shifts with real-world cards. 
+
+The original process used an average hash, where the card is turned into 16 by 16 greyscale, with each bit of the 256 bit map becoming a 1 if the corresponding region is brighter than the image mean, or 0 otherwise. This process is fast and memory efficient, but discards color and spacial detail, leading to middling performance.
+
+This hash can also be computed using Direct Cosine Transform, which uses a downsampled 32 by 32 greyscale image, and outputs an 8 by 8 block of lowest frequency coefficients compared to the DC term. This process uses only 63 bits to represent a card, but struggles at separating 80,000 samples. The other half of the original project used a HSV color histogram, but color descriptors alone ended up with far too many collisions in the large dataset.
+
+The premier new way to represent the cards was in dense pixel descriptors. The card is resized to a 24 by 32 grid in LAB color space, resulting in 2,304 floats to represent the card. This, however, would eat 737 megabytes of memory if all of the database was loaded simultaneously. While this may be resonable on a computer, this system would likely be used on a phone in the real world, where this would be a bigger concern. We would also spend more time calculating the distances between our query point and database points with a larger vector. Plus, we can do better.
+
+\subsection{Representational Compression}
+
+But how? This is where we remember about the lovely compression algorithms that we learned about in this class. This problem lends itself nicely to compression algorithms, becuase we need to process a large amount of complex but sparse data, and the database comparison images must be preprocessed regardless of if we compress them or not. Compression grants us faster query times and less memory usage.
+
+Since we are compressing a database of vectors, we have many approaches to take. The Johnson-Lindenstrauss projection compresses any vector from to $k$ dimensions by multiplying it by a matrix whos entries are drawn from independent standard Gaussians and scaled by $\frac{1}{\sqrt{k}}$. A common variant of the JL projection that requires less computation is achieved by randomly filling in $\frac{2}{3}$ of the entries of the matrix as $0$ and the rest as $\frac{\pm 3}{\sqrt{k}}$. The JL projection is also used in SimHash, where the entries are compressed to bits by using the sign of the value after projecting. 
+
+Additionally, we can use PCA to find the directions of the greatest variance within our database, as we have access to a good representation of the true distribution of cards. Then, those directions are projected onto the descriptors and re-normalized, keeping only the most important dimensions. This method can also be compressed down to bits by using the signs of the projected values.
+
+These methods were evaluated with a set of 1,000 synthetic cards after being passed through image extraction. (Fig. 1) A host of various $k$ values uncovered the representational capacity of the various methods, such as PCA only requring a quarter of the bits as JL to reach the same prediction accuracy.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.6\textwidth]{bytes_vs_top1_synthetic.png}
+    \caption{Per-card byte representation size vs prediction accuracy for synthetic data.}
+\end{figure}
+
+A card can be uniquely identified by the card name, the expansion from which it came from, and the number of that card in the expansion. All three are necessary to uniquely identify a card printing, which we classify with our prediction model. A common error with this matcher is that for a card with multiple printings in different sets but with the same art, the model may predict a different printing, as they are separated only by the symbol on the card which shows the expansion from which it came from. If we relax the model assessment to count predicting the correct card name as a correct prediction, (Fig. 2) the model is able to reach near-perfect accuracy on the entire synthetic data set. This task is even able to be solved within 64 bytes per card by using the PCA bits method.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.6\textwidth]{bytes_vs_name1_synthetic.png}
+    \caption{Per-card byte representation size vs prediction of card name accuracy for synthetic data.}
+\end{figure}
+
+\subsection{Real-World Data}
+
+As the astute reader would probably notice, the values with the synthetic dataset are quite high. Using a canonical image to try and match it to itself (even if it is attempted to be obscured with artificial noise,) is pretty suspicious, and is completely not representative of real-world scenarios. So, we need to gather real-world scenarios to compare against. 
+
+60 different cards were photographed in 10 different conditions, such as a dark background, a light background, against the fuzz of a rug, and more, comprising 600 total samples. (Fig. 3) Most cards in this set are bare, but some appear in plastic sleeves, which are commonly used to protect the card from damage, but desaturate the card's appearance, potentially causing issues with detection and matching. These images were intentionally taken haphazardly to simulate the highly varied sizing, skew, rotation, lighting, centering, and blur of real-world conditions.
+
+\begin{figure}[htbp]
+  \centering
+  \setlength{\tabcolsep}{2pt}
+  \renewcommand{\arraystretch}{1.1}
+  \begin{tabular}{cccc}
+    \cell{../data/eval_images/3-29.jpeg} & \cell{../data/eval_images/6-54.jpeg} 
+      & \cell{../data/eval_images/2-55.jpeg} & \cell{../data/eval_images/6-19.jpeg} \\
+    \cell{../data/eval_images/5-52.jpeg} & \cell{../data/eval_images/8-49.jpeg} 
+      & \cell{../data/eval_images/7-42.jpeg} & \cell{../data/eval_images/2-48.jpeg}
+  \end{tabular}
+  \caption{Selected real-world data images.}
+\end{figure}
+
+Then, the same exact methods can be applied to the real-world data. Of the 600 samples, 511 of them survived through detection and were usable for the matching phase. The matching algorithm fares significantly worse on the real data, as expected, but the patterns remain the same. (Fig. 4) Much like the synthetic data, it fares better when counting correct names but possibly incorrect set editions as a correct detection, but the patterns remain the same. (Fig. 5)
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.6\textwidth]{bytes_vs_top1_real.png}
+    \caption{Per-card byte representation size vs prediction accuracy for real-world data.}
+\end{figure}
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.6\textwidth]{bytes_vs_name1_real.png}
+    \caption{Per-card byte representation size vs prediction of card name accuracy for real-world data.}
+\end{figure}
+
+Ultimately, the method of using the LAB images compressed down to 128 dimensions using PCA was chosen as the frontrunner for the project. It is able to represent a card with merely 128 4-byte floating point dimensions, or 512 bytes per representation. This amounts to 40 MB of memory usage for all of the representations, which is fully reasonable for even mobile devices. It also scores a 62.8\% prediction accuracy on the real data set, compared to 64.4\% for the 2,048-byte PCA compression, and 64.6\% for the uncompressed 6,216-byte LAB. It's also a significant improvement over the prior best 32-bit average hash approach, which scores a 49.7\% accuracy on the same set.
+
+\section{Pitfalls}
+
+The biggest remaining problem with these matchers is that many cards exist in multiple printings, which feature the same art and text box, but are separated by a set symbol found in the center right of the card. As this region comprises a small portion of the card surface, it makes it exceedingly difficult for the model to distinguish between different pritings. This is especially common with popular cards, which exasterbate the impact of this issue. In the real-world testing, virtually every single missed classification on a well-detected card was from this issue. This could be combatted by incentivising the PCA objective to better capture the variance within the regions that contain the set symbol, which could lead to the compressed embeddings to better capture this information and make more accurate predictions.
+
+Additionally, the detection system faces adversity with several conditions, such as excessive shine making it hard for it to distinguish between the borders of a card and the inside. The highest failure rate per background was taken on a textured green binder with fairly direct overhead lighting, causing the cards to have glare and be poorly detected as a result. Potentially using alternate masking methods could reduce the number of false negatives within detections, at the risk of introducing new false positives by detecting non-card objects.
+
+\section{Usage}
+
+To utilize this pipeline, I created a prototype script, where it scans a video input to detect which card is being shown. It displayes the region currently detected as the card, the normalized flat view of the card, and the model's prediction. (Fig. 6) It utilizes some predictive stabilization to reduce flickering, with each prediction lasting a maximum of 10 iterations (around 1 second), so that if a card is being moved, the displays don't dip in and out. I tried it out with cards from my collection which were not included in the evaluation set, and accuracy, latency, and memory usage were completely reasonable.
+
+\begin{figure}[h]
+    \centering
+    \includegraphics[width=0.6\textwidth]{demo-foothills.png}
+    \caption{The prototype card matcher in action.}
+\end{figure}
+
+\section{Code \& Contributions}
+
+View the GitHub repository for the codebase at \href{https://github.com/levkoch/mtg-match-2}{levkoch/mtg-match-2}. The code was created with the use of Claude Code for bug fixes and development. All writing is my own work.
+
+\end{document}

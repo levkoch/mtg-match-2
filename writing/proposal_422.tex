@@ -1,0 +1,32 @@
+\documentclass{article}
+\usepackage{import}
+
+\subimport{}{macro.tex}
+\hypersetup{colorlinks=true,urlcolor=blue}
+\setlength\parindent{0px}
+
+\title{CSE 422 Project Proposal}
+\author{Lev Kochergin}
+\date{November 13, 2026}
+
+\begin{document}
+\maketitle
+
+\section*{Vector Compression Techinques in Magic: The Gathering Card Detection Tool}
+
+\textbf{Motivation} \\
+Many collectors and bulk buyers need a way to assess their inventories ranging into the tens of thousands of cards. As most are processed by hand and inputted into collection software, they are a prime target for being ran instead by a computer vision algorithm to detect what inventory is present in a collection.
+
+Multiple existing tools for detecting Magic: The Gathering cards exist, but they are often slow, require an internet connection to process or require buying specialized hardware. Examples include the one built into the \href{https://apps.apple.com/us/app/tcgplayer/id1247645833}{TCGPlayer app}, or \href{https://tcgmachines.com/product}{TCG Machines}. \\
+
+\textbf{Project Goals} \\
+As something lightweight, we want it to be able to run locally on either a mobile device or a computer. Given a live stream of video, it should be able to accurately identify cards and output which one it is seeing. Live processing is an important constraint, so lookup of query potential cards into the database of known cards should be fast and accurate. It will connect the visuals to important information, like the card name and the set they were released in. \\
+
+\textbf{Why This is Interesting} \\
+There are over 30,000 Magic: The Gathering cards, so we can't use a multi-class regression to detect which card is which. The images contain a large amount of pixel and color data, but not all of that data is relevant for discerning the differences between one card or another. 
+
+In previous testing I've done with this dataset, the best representations for this matching were by using very very naiive and basic features, but I think that more can be extracted out of color histogram data and the like if it is compressed in an effective way via a process like SVD or JL. This dataset previously struggled with feature representations of image information, given that the images are not going to be fed to a neural net, with many low confidence false predictions. Larger features were more faithful to the input, but they also made it challenging to quickly find nearest neighbors in a dataset with tens of thousands of cards to compare against. This project will further explore the way that compression can be used to cut through input noise and more effectively find neighbors through benchmarking and accuracy comparisons.
+
+We will also have to work on detecting the cards within a space and process inputs as quickly as possible, so that they can be an effective tool. However, the data set library of cards that it could detect is well labeled and pretty well-normalized, as the card images are used in many fan sites across the internet. Additionally, the cards themselves are flat, which means that we have to do much less processing to turn the object to face "forward".
+
+\end{document}
